@@ -9,16 +9,35 @@
 //   node check-voice.mjs extract <export> "<name>" [out.json]
 //                                                     writes one voice of an export as a voice file
 //   node check-voice.mjs link <file>                  an "Add to Tonally" link for a voice that passes
-//   node check-voice.mjs replies <file>               a batch of test replies: one per line, a JSON
-//                                                     list, or the skill's "Post: … / Reply: …" form
+//   node check-voice.mjs replies <file> [voice file]  a batch of test replies: one per line, a JSON
+//                                                     list, or the skill's "Post: … / Reply: …" form -
+//                                                     with the voice, put right the way Tonally does
+//                                                     and held against the voice's habits
+//   node check-voice.mjs habits <file>                the habits of the user's own replies (one per
+//                                                     line), as the block that goes into the voice
+//   node check-voice.mjs prompt <voice file> <posts file> [folder]
+//                                                     what Tonally sends the AI for each post - one
+//                                                     file per post, for a blind test
 //
 // Exit code 1 when something must be fixed; warnings alone exit 0. The checks are
-// exported too (check, checkReplies, repliesIn, postsIn, shapeOf, voicesIn, voiceFile), so they can
-// be tested without Node.
+// exported too (check, checkReplies, repliesIn, postsIn, shapeOf, habitsOf, replyPrompt, voicesIn,
+// voiceFile), so they can be tested without Node.
+//
+// tonally/ holds copies of Tonally's own code (extension/background in its repository: prompts.js,
+// shapes.js, writing.js - the same files, kept the same by Tonally's checks), so the prompt and the
+// numbers here are the ones Tonally uses.
+
+import { buildGenerationSystemPrompt, buildGenerationUserPrompt } from './tonally/prompts.mjs';
+import { formRules, replyShapes, tidyReply } from './tonally/shapes.mjs';
+import { countHabits } from './tonally/writing.mjs';
 
 const TEXT_FIELDS = ['summary', 'industry', 'emojiPolicy', 'replyGuidelines', 'postGuidelines', 'quoteGuidelines', 'extraContext'];
 const LIST_FIELDS = ['toneTraits', 'styleRules', 'vocabulary', 'doList', 'dontList', 'examples'];
-const KNOWN = new Set([...TEXT_FIELDS, ...LIST_FIELDS]);
+const KNOWN = new Set([...TEXT_FIELDS, ...LIST_FIELDS, 'habits']);
+// The numbers Tonally reads from a voice's habits (its voicefile.js, cleanHabits).
+const HABIT_KEYS = ['median', 'under40', 'multi', 'stop', 'ask', 'lowerStart', 'allLower', 'exclaim', 'emoji', 'hashtag', 'link', 'dash', 'hyphenDash', 'ellipsis', 'semicolon'];
+// Without these, Tonally has no rule for that habit and the model goes back to its own.
+const HABIT_WANTED = ['multi', 'stop', 'ask', 'lowerStart', 'exclaim', 'emoji', 'hashtag'];
 
 let errors = [];
 let warnings = [];
@@ -221,6 +240,78 @@ function checkVoice(name, voice, selling = false) {
   for (const e of ex) { const w = (e.trim().split(/\s+/)[0] || '').toLowerCase().replace(/[^a-z']/g, ''); if (w) firsts[w] = (firsts[w] || 0) + 1; }
   for (const [w, n] of Object.entries(firsts)) if (n >= 3) warn(`voice.examples: ${n} start with "${w}" - vary the openings.`);
   shapeChecks('voice.examples', ex);
+  habitChecks(voice.habits, ex);
+}
+
+// ---- the voice's habits ------------------------------------------------------------------------
+// Numbers about how the voice's replies run. Tonally turns them into a shape for each suggestion
+// (one a few words, one a sentence, sometimes a question) and rules every one keeps (no full stop,
+// a lowercase start), and puts right what the model drifts back to. Without them a voice from a
+// file gets none of that until 15 replies were posted in it.
+
+const habitsIn = (h) => (h && typeof h === 'object' && !Array.isArray(h) ? (h.reply && typeof h.reply === 'object' ? h.reply : h) : null);
+const LABEL_OF = { under40: 'under 40 characters', multi: 'two or more sentences', stop: 'a full stop at the end', ask: 'a question', lowerStart: 'a lowercase start' };
+
+function habitChecks(raw, ex) {
+  if (raw === undefined) {
+    warn('voice.habits: missing - without them Tonally gives every reply the same shape until 15 replies were posted in the voice. Count them from the user\'s replies (node check-voice.mjs habits <file>), or set them from how they describe their replies (SKILL.md, step 3).');
+    return;
+  }
+  const h = habitsIn(raw);
+  if (!h) return err('voice.habits: should be { "reply": { "median": …, "under40": …, … } }.');
+  for (const [k, v] of Object.entries(h)) {
+    if (k !== 'n' && !HABIT_KEYS.includes(k)) { warn(`voice.habits.reply.${k}: not a number Tonally reads - it is dropped.`); continue; }
+    if (typeof v !== 'number' || !Number.isFinite(v)) { err(`voice.habits.reply.${k}: should be a number.`); continue; }
+    const [lo, hi] = k === 'median' ? [1, 280] : k === 'n' ? [0, 100000] : [0, 100];
+    if (v < lo || v > hi) err(`voice.habits.reply.${k}: ${v} - should be ${lo} to ${hi}${k === 'median' || k === 'n' ? '' : ' (a share in %)'}.`);
+  }
+  if (h.median === undefined || h.under40 === undefined) return err('voice.habits.reply: needs at least "median" (characters) and "under40" (%).');
+  const missing = HABIT_WANTED.filter((k) => h[k] === undefined);
+  if (missing.length) warn(`voice.habits.reply: no ${missing.join(', ')} - Tonally only keeps the habits it has numbers for.`);
+  // The examples should read as a sample of the numbers: the AI copies examples more than rules.
+  const list = ex.map((x) => x.trim()).filter(Boolean);
+  if (list.length < 5) return;
+  const c = countHabits(list);
+  for (const k of ['under40', 'multi', 'stop', 'ask', 'lowerStart']) {
+    if (h[k] !== undefined && Math.abs(c[k] - h[k]) > 25) warn(`voice.examples: ${c[k]}% ${LABEL_OF[k]}, the habits say ${h[k]}% - make the examples a sample of the numbers (or fix the numbers).`);
+  }
+  if (c.median > h.median * 2 + 20 || c.median < h.median / 2 - 10) warn(`voice.examples: median ${c.median} characters, the habits say ${h.median}.`);
+  for (const [k, what] of [['exclaim', 'an exclamation mark'], ['emoji', 'an emoji'], ['hashtag', 'a hashtag']]) {
+    if (h[k] !== undefined && h[k] <= 3 && c[k] > 0) warn(`voice.examples: ${c[k]}% have ${what}, the habits say almost never (${h[k]}%).`);
+  }
+}
+
+// The habits of a list of replies (the user's own), as they go into the voice: { reply: { n, ... } }.
+// Replies copied from X start with the @handles they answer - not part of what was written.
+export function habitsOf(list) {
+  const replies = (list || []).map((r) => String(r).trim().replace(/^(?:@\w+\s+)+/, '')).filter(Boolean);
+  const h = countHabits(replies);
+  return h ? { reply: h } : null;
+}
+
+// ---- the prompt Tonally sends ------------------------------------------------------------------
+// For a reply to `post` ({ text, name, handle }) in this voice: Tonally's own prompt (tonally/
+// prompts.mjs), with a shape for each suggestion drawn from the voice's habits (tonally/shapes.mjs).
+// Tonally writes one suggestion more than it shows and leaves out the one that reads worst.
+// Nothing about the person using it, no learned lessons, no replies posted before: a new voice.
+export function replyPrompt(data, post, { count = 3, rand = Math.random } = {}) {
+  const voice = data?.voice && typeof data.voice === 'object' ? data.voice : {};
+  const h = habitsIn(voice.habits ?? data?.habits);
+  const ask = count + 1;
+  const system = buildGenerationSystemPrompt({ profile: voice, lessons: [], analytics: null, settings: { suggestionCount: ask }, mode: 'reply' });
+  const user = buildGenerationUserPrompt({
+    mode: 'reply',
+    context: { target: { name: post?.name || 'Sam', handle: post?.handle || 'sam', text: String(post?.text || '') } },
+    natural: { shapes: replyShapes(h, ask, rand), form: formRules(h), edits: [], worn: [], phrases: [] },
+    count: ask,
+  });
+  return { system, user, count: ask };
+}
+
+// One prompt as a file a fresh AI answers without anything else to go on.
+export function promptText({ system, user }) {
+  return 'Take the instructions between the lines as your system prompt, then answer the request after them - only with the JSON it asks for.\n\n' +
+    `===== SYSTEM PROMPT =====\n${system}\n\n===== REQUEST =====\n${user}\n`;
 }
 
 // ---- a listing (voice to sell) ------------------------------------------------------------------
@@ -271,7 +362,10 @@ export function check(data) {
   const selling = data.format === 'tonally-voice-submission';
   // "Copy as voice file" marks a voice built from imported posts: never for sale (references/selling.md).
   if (selling && data.fromPosts === true) err('fromPosts: this voice was built from imported posts - it can be improved for your own use, but never sold. Write a voice to sell from scratch.');
-  checkVoice(data.name, data.voice, selling);
+  // Habits next to "voice" rather than in it: Tonally reads them there too.
+  const voice = data.voice && typeof data.voice === 'object' && !Array.isArray(data.voice) && data.voice.habits === undefined && data.habits !== undefined
+    ? { ...data.voice, habits: data.habits } : data.voice;
+  checkVoice(data.name, voice, selling);
   if (selling) checkListing(data.listing, data.voice);
   return { errors, warnings, selling };
 }
@@ -279,9 +373,10 @@ export function check(data) {
 // A batch of test replies (step 4 of the skill), or a user's own replies: each checked like an
 // example, then the batch for its shape and for openings and phrases it keeps repeating.
 // { errors, warnings, shape }.
-export function checkReplies(list, posts = []) {
+export function checkReplies(list, posts = [], habits = null) {
   errors = [];
   warnings = [];
+  const h = habitsIn(habits);
   // A reply that hands the post back to its author (humanizer's "re-explaining what the
   // reader knows"): four or more words in a row from the post it answers.
   const words = (x) => String(x || '').toLowerCase().match(/[a-z0-9']+/g) || [];
@@ -297,9 +392,19 @@ export function checkReplies(list, posts = []) {
     }
   });
   // Replies copied from X start with the @handles they answer - not part of what was written.
-  const replies = list.map((r) => String(r).trim().replace(/^(?:@\w+\s+)+/, '')).filter(Boolean);
+  // With the voice's habits: put right as Tonally does before it shows them (tonally/shapes.mjs).
+  const replies = list.map((r) => String(r).trim().replace(/^(?:@\w+\s+)+/, '')).filter(Boolean).map((r) => (h ? tidyReply(r, h) : r));
   replies.forEach((r, i) => textChecks(`reply ${i + 1}`, r, { example: true }));
-  shapeChecks('replies', replies);
+  if (h) {
+    // Held against the voice's own numbers rather than everyday replies.
+    const c = countHabits(replies);
+    if (c && replies.length >= 5) {
+      if (h.median !== undefined && (c.median > h.median * 2 + 20 || c.median < h.median / 2 - 10)) warn(`replies: median ${c.median} characters, the voice's habits say ${h.median} - the rules or examples pull them that way.`);
+      for (const k of ['under40', 'multi', 'ask']) {
+        if (h[k] !== undefined && Math.abs(c[k] - h[k]) > 25) warn(`replies: ${c[k]}% ${LABEL_OF[k]}, the voice's habits say ${h[k]}%.`);
+      }
+    }
+  } else shapeChecks('replies', replies);
   const firsts = {};
   for (const r of replies) { const w = (r.split(/\s+/)[0] || '').toLowerCase().replace(/[^a-z']/g, ''); if (w) firsts[w] = (firsts[w] || 0) + 1; }
   for (const [w, n] of Object.entries(firsts)) if (n >= 3 && n / replies.length > 0.25) warn(`replies: ${n} of ${replies.length} start with "${w}" - vary the openings.`);
@@ -375,6 +480,7 @@ export function voiceFile(data, name) {
   if (!p) return null;
   const voice = {};
   for (const f of [...TEXT_FIELDS, ...LIST_FIELDS]) if (p[f] !== undefined && p[f] !== '') voice[f] = p[f];
+  if (habitsIn(p.habits)) voice.habits = { reply: habitsIn(p.habits) };
   return { file: { format: 'tonally-voice', version: 1, name: String(p.name).slice(0, 24), voice }, fromPosts: fromPosts(p) };
 }
 
@@ -388,17 +494,49 @@ async function main(args) {
     return data ? [data, ''] : [null, `${path} is not valid JSON.`];
   };
   if (!args.length || args[0] === '-h' || args[0] === '--help') {
-    console.log('Usage: node check-voice.mjs <voice file | tonally export>\n       node check-voice.mjs extract <export> "<name>" [out.json]\n       node check-voice.mjs link <voice file>\n       node check-voice.mjs replies <file of replies>');
+    console.log('Usage: node check-voice.mjs <voice file | tonally export>\n       node check-voice.mjs extract <export> "<name>" [out.json]\n       node check-voice.mjs link <voice file>\n       node check-voice.mjs replies <file of replies> [voice file]\n       node check-voice.mjs habits <file of the user\'s replies>\n       node check-voice.mjs prompt <voice file> <file of posts> [folder]');
     return args.length ? 0 : 1;
+  }
+  if (args[0] === 'habits') {
+    if (!fs.existsSync(args[1] || '')) return console.error(`✗ No file at ${args[1] || '(none given)'}.`), 1;
+    const h = habitsOf(repliesIn(fs.readFileSync(args[1], 'utf8')));
+    if (!h) return console.error(`✗ No replies in ${args[1]} - one per line.`), 1;
+    console.log(`Counted over ${h.reply.n} replies. Put this inside "voice":\n\n"habits": ${JSON.stringify(h)}`);
+    if (h.reply.n < 10) console.log(`\n! Only ${h.reply.n} replies - the shares jump by ${Math.round(100 / h.reply.n)}% with each one. Check them against what the user told you, or ask for more replies.`);
+    return 0;
+  }
+  if (args[0] === 'prompt') {
+    const [data, problem] = read(args[1] || '');
+    if (!data) return console.error(`✗ ${problem}`), 1;
+    if (!fs.existsSync(args[2] || '')) return console.error(`✗ No file of posts at ${args[2] || '(none given)'} - write the test posts there, one "Post: …" each.`), 1;
+    const text = fs.readFileSync(args[2], 'utf8');
+    const posts = /^\s*post\s*:/im.test(text)
+      ? text.split(/^\s*post\s*:\s*/im).map((p) => p.replace(/^\s*reply\s*:[\s\S]*$/im, '').trim()).filter(Boolean)
+      : text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (!posts.length) return console.error(`✗ No posts in ${args[2]}.`), 1;
+    const dir = args[3] || 'tonally-test';
+    fs.mkdirSync(dir, { recursive: true });
+    posts.forEach((post, i) => fs.writeFileSync(`${dir}/prompt-${String(i + 1).padStart(2, '0')}.txt`, promptText(replyPrompt(data, { text: post }))));
+    const { count } = replyPrompt(data, { text: posts[0] });
+    console.log(`✓ ${posts.length} prompt${posts.length === 1 ? '' : 's'} in ${dir}/ - what Tonally sends the AI for each post, asking for ${count} replies (it shows ${count - 1}).`);
+    if (!habitsIn(data.voice?.habits ?? data.habits)) console.log('! The voice has no habits: every reply gets the same shape. Add them first (node check-voice.mjs habits, or SKILL.md step 3).');
+    return 0;
   }
   if (args[0] === 'replies') {
     if (!fs.existsSync(args[1] || '')) return console.error(`✗ No file at ${args[1] || '(none given)'}.`), 1;
+    let habits = null;
+    if (args[2]) {
+      const [data, problem] = read(args[2]);
+      if (!data) return console.error(`✗ ${problem}`), 1;
+      habits = habitsIn(data.voice?.habits ?? data.habits);
+    }
     const text = fs.readFileSync(args[1], 'utf8');
     const list = repliesIn(text);
     if (!list.length) return console.error(`✗ No replies in ${args[1]} - one per line, or "Reply: …" lines.`), 1;
-    const res = checkReplies(list, postsIn(text));
+    const res = checkReplies(list, postsIn(text), habits);
     const s = res.shape;
-    console.log(`${s.n} replies, real replies in brackets: median ${s.median} characters (${REAL.median}) · under 40 characters ${s.under40}% (${REAL.under40}%) · two or more sentences ${s.multi}% (${REAL.multi}%) · full stop at the end ${s.stop}% (${REAL.stop}%) · a question ${s.ask}% (${REAL.ask}%)`);
+    const ref = habits ? { ...REAL, ...habits } : REAL;
+    console.log(`${s.n} replies, ${habits ? "the voice's habits" : 'real replies'} in brackets: median ${s.median} characters (${ref.median}) · under 40 characters ${s.under40}% (${ref.under40}%) · two or more sentences ${s.multi}% (${ref.multi ?? '-'}%) · full stop at the end ${s.stop}% (${ref.stop ?? '-'}%) · a question ${s.ask}% (${ref.ask ?? '-'}%)`);
     for (const m of res.errors) console.log(`✗ ${m}`);
     for (const m of res.warnings) console.log(`! ${m}`);
     if (s.n < 5) console.log('! Under 5 replies - too few to judge their shape; 8 to 10 work best.');

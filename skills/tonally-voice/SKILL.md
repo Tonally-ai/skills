@@ -39,9 +39,10 @@ Ask these one or two at a time and wait for the answers. Skip what the user alre
 7. Optional: things they wrote - pasted into the chat, or files and folders they point you to
    (notes, blog posts, newsletters). Read only the files they point you to. Three or more pieces
    work best. If they include replies, save them to a file, one per line, and run
-   `node scripts/check-voice.mjs replies <that file>`: its first line gives their typical length,
-   full stops and questions, to write into the rules as numbers. Keep reply habits apart from post
-   habits - posts usually run several times longer.
+   `node scripts/check-voice.mjs habits <that file>`: it counts how their replies run - length,
+   full stops, capitals, questions - and prints the `habits` block for the file (step 3). Ten or
+   more replies make good numbers. Keep reply habits apart from post habits - posts usually run
+   several times longer; only replies go into `habits`.
 
    **Reading the samples.** Take the manner, never the content: how long, how they open and
    close, punctuation, capitals, vocabulary, rhythm - but no facts, names, numbers or stories from
@@ -87,17 +88,65 @@ Then read `references/what-x-rewards.md`: what X's own code does with a reply. I
 replies that only make sense under the post they answer, wording that never repeats from reply to
 reply, no dunking, and no links or @mentions by default.
 
-## 4. Test it before saving
+### The numbers: `habits`
 
-Write replies in the voice to 8 to 10 made-up posts in the user's niche - posts you invent, not
-real ones from X. Mix the situations: a question, a take to agree with, one to push back on, a
-frustrated post, something light, and a couple where a few words is the right reply. Show them as
-`Post: …` / `Reply: …`.
+Words alone do not hold a model to a length or a habit - it drifts back to one tidy sentence of
+about 90 characters with a full stop. So the voice also carries numbers about how its replies
+run. From them Tonally gives each suggestion its own shape (one a few words, one a sentence,
+sometimes a question), adds rules every reply keeps ("start with a lowercase letter", "no full
+stop at the end"), puts right what the model gets wrong anyway, and leaves out the suggestion
+that runs far longer than the voice ever does. A voice without them gets none of this until 15
+replies were posted in it.
 
-Save them to a file in that same form and run `node scripts/check-voice.mjs replies <that file>`.
-It flags a batch that is all long, all one shape or keeps opening the same way - patterns no
-single reply shows - and a reply that repeats its post back. Fix the rules behind anything it
-flags before showing the user.
+- **From their replies** (best): `node scripts/check-voice.mjs habits <file>` (step 1) prints the
+  block. Use it as it is.
+- **From the interview**, when there are no replies: set the numbers from what the user said,
+  with everyday replies on X as the scale (median 26 characters, 70% under 40):
+
+  | They say | median | under40 | multi |
+  | --- | --- | --- | --- |
+  | mostly a few words | 25-35 | 60-75 | 5 |
+  | a sentence or so | 45-70 | 30-45 | 10-20 |
+  | fuller answers | 90-140 | 10-20 | 30-50 |
+
+  - `lowerStart` (% starting lowercase): 90 for "lowercase", 5 for sentence case, 40 for both.
+    `allLower`: 70 when they never use capitals, else 0-10.
+  - `stop` (% ending on a full stop): 5 for "rarely", 30 for "on longer replies", 80 for "always".
+  - `ask` (% with a question): 5 for "rarely asks", 20-30 for "often asks".
+  - `exclaim`, `emoji`, `hashtag` (% with one): 0 for never, 10-20 for sometimes.
+
+All shares are 0 to 100; `median` is in characters. Leave out `n` unless you counted replies.
+**The examples are a sample of these numbers**: with `under40` at 60 and 8 examples, about 5 are
+under 40 characters; with `stop` at 5, none ends on a full stop. The checker holds them against
+each other (step 6).
+
+## 4. Test it before saving - blind
+
+You know what the voice is meant to sound like, so replies you write in it will sound right. The
+model in Tonally - often a small, fast one - only has the file. Test what *it* makes of the file:
+
+1. Save the voice (step 5) and write 8 to 10 made-up posts in the user's niche to a file, each
+   starting with `Post: ` - posts you invent, not real ones from X. Mix the situations: a
+   question, a take to agree with, one to push back on, a frustrated post, something light, and a
+   couple where a few words is the right reply.
+2. `node scripts/check-voice.mjs prompt <voice file> <posts file>` writes, for each post, exactly
+   what Tonally sends the AI (`tonally-test/prompt-01.txt`, …) - the voice, Tonally's rules and a
+   shape for each reply drawn from the habits.
+3. Give each prompt file to a **fresh subagent** with nothing else - not the interview, not this
+   skill, not what you intend (in Claude Code: the Agent tool, with the file's text as the whole
+   task; use a small, fast model if you can choose). Several prompts may go to one fresh subagent,
+   told to answer each on its own. Without subagents, ask the user to paste one or two prompt files
+   into a new chat with the model they use in Tonally and send you the answers - or, if neither
+   works, write the replies yourself from the prompt files alone and tell the user the test was
+   not blind.
+4. Put every reply that comes back into a file as `Post: …` followed by its `Reply: …` lines, and
+   run `node scripts/check-voice.mjs replies <that file> <voice file>`. It puts the replies right the
+   way Tonally does, holds them against the voice's habits, and flags a batch that is all long, all
+   one shape or keeps opening the same way - patterns no single reply shows - and a reply that
+   repeats its post back. Delete `tonally-test/` when done.
+
+Fix the **rules, examples or habits** behind anything it flags - never just the replies - and test
+again.
 
 Then read each reply once more as the post's author would: does it start from something new,
 or from what they just wrote? Does it argue with something nobody said? Would it still make
@@ -128,10 +177,14 @@ For a voice **for themselves** (or one improved for their own use):
     "quoteGuidelines": "how it writes quote posts",
     "doList": ["things to do"],
     "dontList": ["things never to do"],
-    "examples": ["5 to 8 new example replies, each under 280 characters - 2 or 3 of only a few words"]
+    "examples": ["5 to 8 new example replies, each under 280 characters - 2 or 3 of only a few words"],
+    "habits": { "reply": { "median": 32, "under40": 60, "multi": 10, "stop": 5, "ask": 10, "lowerStart": 90, "allLower": 70, "exclaim": 0, "emoji": 0, "hashtag": 0 } }
   }
 }
 ```
+
+`habits` holds the numbers from step 3 - those above are only an example of the form. Counted from
+the user's replies, keep the `n` the checker printed.
 
 For a voice **to sell**, the same with `"format": "tonally-voice-submission"` and the listing
 added next to `voice`:
@@ -158,7 +211,7 @@ node scripts/check-voice.mjs <the file>
 
 It checks the file against the limits Tonally applies, and flags what reads as machine-written
 or breaks the creator rules - including examples that are all long, all two sentences or all
-ending in a full stop. Fix every `✗`. Look at each `!` and fix it unless there is a good
+ending in a full stop, and examples that do not match the voice's habits. Fix every `✗`. Look at each `!` and fix it unless there is a good
 reason (for example, the user really does say that phrase). Run it again until it ends with `✓`.
 If Node is not available, go through the same points by hand: `references/natural-writing.md`,
 and the limits in the template above.

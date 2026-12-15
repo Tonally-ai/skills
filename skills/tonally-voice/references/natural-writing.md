@@ -20,7 +20,8 @@ sentences. Real replies are short and plain. What everyday replies on X look lik
 | Ask a question | 7% |
 
 The same people write posts several times as long, so replies need their own rules. Numbers vary
-by niche; treat these as a sense of scale, not as targets.
+by niche; treat these as a sense of scale, not as targets. The voice's own numbers go into its
+`habits` (SKILL.md, step 3): Tonally holds every reply to them, which rules in words alone cannot.
 
 ## Keep out of the voice
 
